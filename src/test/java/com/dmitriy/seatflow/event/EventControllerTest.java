@@ -3,10 +3,16 @@ package com.dmitriy.seatflow.event;
 import com.dmitriy.seatflow.common.error.RequestValidationException;
 import com.dmitriy.seatflow.common.error.ResourceNotFoundException;
 import com.dmitriy.seatflow.event.dto.CreateEventRequest;
+import com.dmitriy.seatflow.event.dto.EventCatalogFilter;
+import com.dmitriy.seatflow.event.dto.EventCatalogItemResponse;
 import com.dmitriy.seatflow.event.dto.EventResponse;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
@@ -18,6 +24,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -35,6 +42,87 @@ class EventControllerTest {
 
     @MockitoBean
     private EventService eventService;
+
+    @MockitoBean
+    private EventCatalogService eventCatalogService;
+
+    @Test
+    void shouldBindCatalogFiltersAndReturnPageMetadata() throws Exception {
+        Instant from = Instant.parse("2027-01-01T00:00:00Z");
+        Instant to = Instant.parse("2027-02-01T00:00:00Z");
+        EventCatalogFilter filter = new EventCatalogFilter("ball", "Moscow", from, to);
+        PageRequest pageable = PageRequest.of(1, 2, Sort.by("startsAt", "id"));
+        EventCatalogItemResponse item = new EventCatalogItemResponse(
+                UUID.randomUUID(), "Football Match", null, from, from.plusSeconds(3600),
+                UUID.randomUUID(), "Arena", "Moscow", UUID.randomUUID(), "Main Hall"
+        );
+        when(eventCatalogService.search(filter, pageable))
+                .thenReturn(new PageImpl<>(List.of(item), pageable, 3));
+
+        mockMvc.perform(get("/api/v1/events")
+                        .param("title", "ball")
+                        .param("city", "Moscow")
+                        .param("startsFrom", from.toString())
+                        .param("startsTo", to.toString())
+                        .param("page", "1")
+                        .param("size", "2"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].title").value("Football Match"))
+                .andExpect(jsonPath("$.content[0].venueName").value("Arena"))
+                .andExpect(jsonPath("$.page.number").value(1))
+                .andExpect(jsonPath("$.page.size").value(2))
+                .andExpect(jsonPath("$.page.totalElements").value(3))
+                .andExpect(jsonPath("$.page.totalPages").value(2));
+
+        verify(eventCatalogService).search(filter, pageable);
+    }
+
+    @Test
+    void shouldUseCatalogDefaultsWithoutFilters() throws Exception {
+        EventCatalogFilter filter = new EventCatalogFilter(null, null, null, null);
+        PageRequest pageable = PageRequest.of(0, 20, Sort.by("startsAt", "id"));
+        when(eventCatalogService.search(filter, pageable)).thenReturn(Page.empty(pageable));
+
+        mockMvc.perform(get("/api/v1/events"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content").isEmpty())
+                .andExpect(jsonPath("$.page.number").value(0))
+                .andExpect(jsonPath("$.page.size").value(20));
+
+        verify(eventCatalogService).search(filter, pageable);
+    }
+
+    @Test
+    void shouldRejectInvalidCatalogDate() throws Exception {
+        mockMvc.perform(get("/api/v1/events").param("startsFrom", "not-a-date"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
+        verifyNoInteractions(eventCatalogService);
+    }
+
+    @Test
+    void shouldRejectCatalogPageSizeOverLimit() throws Exception {
+        mockMvc.perform(get("/api/v1/events").param("size", "101"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
+        verifyNoInteractions(eventCatalogService);
+    }
+
+    @Test
+    void shouldReturnBadRequestForReversedCatalogDates() throws Exception {
+        Instant later = Instant.parse("2027-02-01T00:00:00Z");
+        Instant earlier = Instant.parse("2027-01-01T00:00:00Z");
+        EventCatalogFilter filter = new EventCatalogFilter(null, null, later, earlier);
+        PageRequest pageable = PageRequest.of(0, 20, Sort.by("startsAt", "id"));
+        when(eventCatalogService.search(filter, pageable))
+                .thenThrow(new RequestValidationException("startsFrom must not be later than startsTo"));
+
+        mockMvc.perform(get("/api/v1/events")
+                        .param("startsFrom", later.toString())
+                        .param("startsTo", earlier.toString()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("startsFrom must not be later than startsTo"));
+    }
 
     /**
      * Проверяет успешное создание события.

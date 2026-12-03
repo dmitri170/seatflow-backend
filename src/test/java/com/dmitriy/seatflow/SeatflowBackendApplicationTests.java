@@ -1,7 +1,13 @@
 package com.dmitriy.seatflow;
 
+import com.dmitriy.seatflow.common.error.RequestValidationException;
+import com.dmitriy.seatflow.event.Event;
+import com.dmitriy.seatflow.event.EventCatalogService;
+import com.dmitriy.seatflow.event.EventRepository;
 import com.dmitriy.seatflow.event.EventService;
 import com.dmitriy.seatflow.event.dto.CreateEventRequest;
+import com.dmitriy.seatflow.event.dto.EventCatalogFilter;
+import com.dmitriy.seatflow.event.dto.EventCatalogItemResponse;
 import com.dmitriy.seatflow.event.dto.EventResponse;
 import com.dmitriy.seatflow.eventseat.EventSeatRepository;
 import com.dmitriy.seatflow.hall.Hall;
@@ -13,11 +19,15 @@ import com.dmitriy.seatflow.eventpricing.EventSectorPriceService;
 import com.dmitriy.seatflow.eventpricing.dto.EventSectorPriceResponse;
 import com.dmitriy.seatflow.eventpricing.dto.SetEventPricesRequest;
 import com.dmitriy.seatflow.eventpricing.dto.SetEventSectorPriceRequest;
+import jakarta.persistence.EntityManager;
 import java.math.BigDecimal;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
 import org.testcontainers.junit.jupiter.Container;
@@ -30,6 +40,7 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Testcontainers
 @SpringBootTest
@@ -43,6 +54,15 @@ class SeatflowBackendApplicationTests {
 
 	@Autowired
 	private EventService eventService;
+
+	@Autowired
+	private EventCatalogService eventCatalogService;
+
+	@Autowired
+	private EventRepository eventRepository;
+
+	@Autowired
+	private EntityManager entityManager;
 
 	@Autowired
 	private EventSeatRepository eventSeatRepository;
@@ -83,7 +103,56 @@ class SeatflowBackendApplicationTests {
 
 		assertThat(schemaExists).isTrue();
 		// Проверяем не только количество, но и порядок применённых миграций.
-		assertThat(appliedVersions).containsExactly("1", "2", "3", "4", "5", "6","7");
+		assertThat(appliedVersions).containsExactly("1", "2", "3", "4", "5", "6", "7", "8");
+	}
+
+	@Test
+	@Transactional
+	void shouldFilterAndPageEventCatalog() {
+		Venue venue = venueRepository.save(new Venue(
+				"Catalog Arena", "Kazan", "Catalog Address 1", "Europe/Moscow"));
+		Venue otherVenue = venueRepository.save(new Venue(
+				"Other Arena", "Moscow", "Catalog Address 2", "Europe/Moscow"));
+		Hall hall = hallRepository.save(new Hall(venue, "Main Hall", 100));
+		Hall otherHall = hallRepository.save(new Hall(otherVenue, "Other Hall", 100));
+		Instant from = Instant.parse("2027-01-01T10:00:00Z");
+		Instant to = Instant.parse("2027-01-02T10:00:00Z");
+		Event first = new Event(hall, "Live 100%_! Show", null, from, from.plusSeconds(3600));
+		Event second = new Event(hall, "Live 100%_! Encore", null, to, to.plusSeconds(3600));
+		Event wrongCity = new Event(otherHall, "Live 100%_! Away", null, from, from.plusSeconds(3600));
+		Event wrongTitle = new Event(hall, "Live 100XYZx! Show", null, from, from.plusSeconds(3600));
+		Event tooEarly = new Event(hall, "Live 100%_! Early", null, from.minusSeconds(1), from.plusSeconds(3600));
+		Event tooLate = new Event(hall, "Live 100%_! Late", null, to.plusSeconds(1), to.plusSeconds(3600));
+		eventRepository.saveAllAndFlush(List.of(second, wrongCity, wrongTitle, tooEarly, first, tooLate));
+		// Проверяем чтение из БД, а не уже загруженные в текущую сессию объекты.
+		entityManager.clear();
+
+		EventCatalogFilter filter = new EventCatalogFilter("LIVE 100%_!", "kAZAN", from, to);
+		Sort sort = Sort.by("startsAt", "id");
+		Page<EventCatalogItemResponse> page = eventCatalogService.search(filter, PageRequest.of(0, 1, sort));
+		Page<EventCatalogItemResponse> next = eventCatalogService.search(filter, PageRequest.of(1, 1, sort));
+
+		assertThat(page.getTotalElements()).isEqualTo(2);
+		assertThat(page.getTotalPages()).isEqualTo(2);
+		assertThat(page.getContent()).singleElement().satisfies(item -> {
+			assertThat(item.id()).isEqualTo(first.getId());
+			assertThat(item.venueId()).isEqualTo(venue.getId());
+			assertThat(item.venueName()).isEqualTo("Catalog Arena");
+			assertThat(item.city()).isEqualTo("Kazan");
+			assertThat(item.hallId()).isEqualTo(hall.getId());
+			assertThat(item.hallName()).isEqualTo("Main Hall");
+		});
+		assertThat(next.getContent()).extracting(EventCatalogItemResponse::id).containsExactly(second.getId());
+	}
+
+	@Test
+	void shouldRejectReversedEventCatalogDates() {
+		Instant earlier = Instant.parse("2027-01-01T10:00:00Z");
+		EventCatalogFilter filter = new EventCatalogFilter(null, null, earlier.plusSeconds(1), earlier);
+
+		assertThatThrownBy(() -> eventCatalogService.search(filter, PageRequest.of(0, 20)))
+				.isInstanceOf(RequestValidationException.class)
+				.hasMessage("startsFrom must not be later than startsTo");
 	}
 
 	@Test
